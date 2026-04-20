@@ -20,10 +20,6 @@ build/
 
 # Config
 .cursor/
-# Ignore local .github clutter but keep Actions workflows versioned
-.github/*
-!.github/workflows/
-!.github/workflows/**
 config/config.yaml
 config/config.yaml.poc
 
