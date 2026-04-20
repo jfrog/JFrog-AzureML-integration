@@ -781,7 +781,66 @@ az role assignment create \
   --scope "/subscriptions/<subscription-id>/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT_NAME"
 ```
 
-**Continue with the Federated Identity Credentials Creation:**
+**Configure Function App settings:**
+
+These environment variables control the token rotation behavior. For more information, see [Configure function app settings](https://learn.microsoft.com/en-us/azure/azure-functions/functions-how-to-use-azure-function-app-settings).
+
+```bash
+az functionapp config appsettings set \
+  --name $FUNCTION_APP_NAME \
+  --resource-group $RESOURCE_GROUP \
+  --settings \
+    KEY_VAULT_NAME="$KEY_VAULT_NAME" \
+    ARTIFACTORY_URL="https://<your-jfrog-instance>.jfrog.io" \
+    JFROG_OIDC_PROVIDER_NAME="<oidc-provider-name>" \
+    AZURE_AD_TOKEN_AUDIENCE="<azure-app-client-id>" \
+    ARTIFACTORY_TOKEN_SECRET_NAME="artifactory-access-token-secret" \
+    SECRET_TTL="21600" \
+    AzureWebJobsStorage__accountName="$STORAGE_ACCOUNT_NAME"
+```
+
+| Setting | Description |
+|---------|-------------|
+| `KEY_VAULT_NAME` | Name of the AzureML workspace Key Vault |
+| `ARTIFACTORY_URL` | Base URL of your JFrog platform (e.g. `https://myorg.jfrog.io`) |
+| `JFROG_OIDC_PROVIDER_NAME` | Name of the OIDC provider configured in JFrog (created in [step 4](#4-jfrog-artifactory-oidc-configuration-rr-jfrog-administrator-or-project-admin)) |
+| `AZURE_AD_TOKEN_AUDIENCE` | Azure Entra ID App Registration Client ID (from [step 1](#create-azure-entra-id-app-registration)) |
+| `ARTIFACTORY_TOKEN_SECRET_NAME` | Key Vault secret name where the rotated token is stored |
+| `SECRET_TTL` | Token time-to-live in seconds (default: `21600` = 6 hours) |
+
+---
+
+#### 2c. Deploy the Function Code
+
+Package and deploy the token rotation function to the Function App. For more information, see [Zip push deployment for Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/deployment-zip-push).
+
+```bash
+# Create deployment package
+cd 2_secret_rotation_function
+zip -r function_app.zip . \
+  -x "terraform/*" "__pycache__/*" ".venv/*" "*.pyc" \
+     ".pytest_cache/*" "local.settings.json" ".env"
+
+# Deploy to Azure
+az functionapp deployment source config-zip \
+  --resource-group $RESOURCE_GROUP \
+  --name $FUNCTION_APP_NAME \
+  --src function_app.zip \
+  --build-remote true \
+  --timeout 600
+
+# Clean up
+rm function_app.zip
+cd -
+```
+
+**Invoke the function once** to perform the initial token rotation (otherwise the Key Vault secret is only updated on the next timer invocation):
+
+```bash
+FUNCTION_KEY=$(az functionapp keys list \
+  --resource-group $RESOURCE_GROUP \
+  --name $FUNCTION_APP_NAME \
+  --query "functionKeys.default" -o tsv)
 
 Described in [Step 3](#3-federated-identity-credentials-rr-azure-administrator)
 
@@ -815,11 +874,13 @@ Described in [Step 3](#3-federated-identity-credentials-rr-azure-administrator)
 
 ---
 
-### 3. Federated Identity Credentials (R&R: Azure Administrator)
 
-Federated credentials allow the Function App managed identity to exchange tokens with the Azure Entra ID App Registration. This establishes trust between your Function App and Azure Entra ID.
+### 3. Update Azure Entra ID App Registration by enabling Assignment Required (R&R: Azure Administrator)
 
-For more information, see the [Azure Managed Identities documentation](https://learn.microsoft.com/en-us/azure/active-directory/managed-identities-azure-resources/).
+By default, **Assignment Required** is set to **No** on the enterprise application. This means any user or service principal in your tenant can acquire an access token from the app registration. Since the JFrog Credential Provider exchanges this token with Artifactory for image pull credentials, leaving this open is a security concern.
+
+
+Setting **Assignment Required** to **Yes** ensures that only explicitly assigned principals can obtain tokens from the app.
 
 ### Prerequisites
 
@@ -829,58 +890,6 @@ TENANT_ID=<tenant id> #(also called `azure_tenant_id`)
 FUNCTION_APP_NAME="<your-function-app-name>" #e.g. artifactory-token-rotation
 RESOURCE_GROUP="<your-resource-group>"
 ```
-
-### Get Function App principalId 
-
-```bash
-
-PRINCIPAL_ID=$(az functionapp identity show \
-  --name $FUNCTION_APP_NAME \
-  --resource-group $RESOURCE_GROUP \
-  --query "principalId" \
-  -o tsv)
-```
-
-### Create Federated Identity Credential
-
-```bash
-
-FEDERATED_CREDENTIAL_NAME="function-app-federated-credential"
-AUDIENCE="api://AzureADTokenExchange"
-ISSUER="https://login.microsoftonline.com/$TENANT_ID/v2.0"
-
-# Create the federated credential
-az ad app federated-credential create \
-  --id "$APP_CLIENT_ID" \
-  --parameters "{
-    \"name\": \"$FEDERATED_CREDENTIAL_NAME\",
-    \"issuer\": \"$ISSUER\",
-    \"subject\": \"$PRINCIPAL_ID\",
-    \"audiences\": [\"$AUDIENCE\"],
-    \"description\": \"Federated credential for Function App managed identity\"
-  }"
-```
-
-### Verify Federated Credential
-
-```bash
-# List federated credentials
-az ad app federated-credential list --id "$APP_CLIENT_ID"
-```
-
-You should see your federated credential with:
-
-- `issuer`: `https://login.microsoftonline.com/<TENANT_ID>/v2.0`
-- `subject`: Your Function App identity object ID
-- `audiences`: `["api://AzureADTokenExchange"]`
-
----
-
-### 4. Update Azure Entra ID App Registration by enabling Assignment Required (R&R: Azure Administrator)
-
-By default, **Assignment Required** is set to **No** on the enterprise application. This means any user or service principal in your tenant can acquire an access token from the app registration.
-
-Setting **Assignment Required** to **Yes** ensures that only explicitly assigned principals can obtain tokens from the app.
 
 **Enable via Azure Portal:**
 
@@ -967,7 +976,7 @@ After this, the credential provider will continue to work via the federated cred
 
 ---
 
-### 5. JFrog Artifactory OIDC Configuration (R&R: JFrog Administrator or Project Admin)
+### 4. JFrog Artifactory OIDC Configuration (R&R: JFrog Administrator or Project Admin)
 
 Configure JFrog Artifactory to accept OIDC tokens from Azure. This involves creating an OIDC provider and an identity mapping in Artifactory.
 
@@ -1065,82 +1074,7 @@ curl -X GET "https://$ARTIFACTORY_URL/access/api/v1/oidc/$OIDC_PROVIDER_NAME" \
 
 ---
 
-### 6. Deploy function code
-
-### Option 1 - Manual
-
-#### Prerequisites
-
-```bash
-KEY_VAULT_NAME="<azureml-workspac-key-vault-name>"
-ARTIFACTORY_URL="https://<your-jfrog-instance>.jfrog.io" 
-JFROG_OIDC_PROVIDER_NAME="<oidc-provider-configured-in-jfrog-name>" 
-AZURE_AD_TOKEN_AUDIENCE="<azure-entra-id-app-registration-client-id>" 
-ARTIFACTORY_TOKEN_SECRET_NAME="<key-vault-secret-name>" #where the rotated token is stored
-SECRET_TTL="<token-time-to-live-in seconds>" #(default: `21600` = 6 hours)
-```
-
-#### Configure Function App settings:
-
-These environment variables control the token rotation behavior. For more information, see [Configure function app settings](https://learn.microsoft.com/en-us/azure/azure-functions/functions-how-to-use-azure-function-app-settings).
-
-```bash
-az functionapp config appsettings set \
-  --name $FUNCTION_APP_NAME \
-  --resource-group $RESOURCE_GROUP \
-  --settings \
-    KEY_VAULT_NAME="$KEY_VAULT_NAME" \
-    ARTIFACTORY_URL="$ARTIFACTORY_URL" \
-    JFROG_OIDC_PROVIDER_NAME="$JFROG_OIDC_PROVIDER_NAME" \
-    AZURE_AD_TOKEN_AUDIENCE="$AZURE_AD_TOKEN_AUDIENCE" \
-    ARTIFACTORY_TOKEN_SECRET_NAME="$ARTIFACTORY_TOKEN_SECRET_NAME" \
-    SECRET_TTL="$SECRET_TTL" \
-    AzureWebJobsStorage__accountName="$STORAGE_ACCOUNT_NAME"
-```
-
-#### Deploy the Function Code
-
-Package and deploy the token rotation function to the Function App. For more information, see [Zip push deployment for Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/deployment-zip-push).
-
-```bash
-# Create deployment package
-cd 2_secret_rotation_function
-zip -r function_app.zip . \
-  -x "terraform/*" "__pycache__/*" ".venv/*" "*.pyc" \
-     ".pytest_cache/*" "local.settings.json" ".env"
-
-# Deploy to Azure
-az functionapp deployment source config-zip \
-  --resource-group $RESOURCE_GROUP \
-  --name $FUNCTION_APP_NAME \
-  --src function_app.zip \
-  --build-remote true \
-  --timeout 600
-
-# Clean up
-rm function_app.zip
-cd -
-```
-
-**Invoke the function once** to perform the initial token rotation (otherwise the Key Vault secret is only updated on the next timer invocation):
-
-```bash
-FUNCTION_KEY=$(az functionapp keys list \
-  --resource-group $RESOURCE_GROUP \
-  --name $FUNCTION_APP_NAME \
-  --query "functionKeys.default" -o tsv)
-
-FUNCTION_URL="https://${FUNCTION_APP_NAME}.azurewebsites.net"
-
-curl -s -X POST "$FUNCTION_URL/api/KeyVaultSecretRotation" \
-  -H "x-functions-key: $FUNCTION_KEY" \
-  -H "Content-Type: application/json"
-```
-
-A `200` response with `{"status": "ok", ...}` confirms the rotation is working. In case of any error or failure, see [Azure Function App troubleshooting documentation](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-functions/welcome-azure-functions).
-
-
-### Option 2 - Automation
+### 5. Deploy function code
 
 ```bash
 cd 2_secret_rotation_function/terraform
@@ -1151,7 +1085,7 @@ cd 2_secret_rotation_function/terraform
 
 ---
 
-### 7. You are ready to set up the AzureML and JFrog development environment
+### 6. You are ready to set up the AzureML and JFrog development environment
 
 See: [JFrog Setup (R&R: JFrog Administrator or Project Admin)](#jfrog-setup-rr-jfrog-administrator-or-project-admin)
 
